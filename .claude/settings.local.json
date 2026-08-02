@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(cd C:\\\\Users\\\\Chest\\\\Documents\\\\Wezzystrap-2.3.0; python -m py_compile src\\\\wezzystrap\\\\proxy\\\\master.py; echo \"MASTER EXIT: $LASTEXITCODE\"; python -m py_compile src\\\\wezzystrap\\\\proxy\\\\server.py; echo \"SERVER EXIT: $LASTEXITCODE\")",
+      "PowerShell(cd C:\\\\Users\\\\Chest\\\\Documents\\\\Wezzystrap-2.3.0; $env:PYTHONPATH=\"C:\\\\Users\\\\Chest\\\\Documents\\\\Wezzystrap-2.3.0\\\\src\"; python -c \"import wezzystrap.proxy.master\" 2>&1 | Select-Object -Last 40)"
+    ]
+  }
+}

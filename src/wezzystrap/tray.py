@@ -1,0 +1,606 @@
+"""System tray implementation."""
+
+import ctypes
+import os
+import sys
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+from PyQt6.QtCore import Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QDesktopServices, QIcon
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QSystemTrayIcon,
+    QVBoxLayout,
+)
+
+from .gui import (
+    LogsWindow,
+    ReplacerConfigWindow,
+    ThemeManager,
+)
+from .utils import (
+    APP_DISCORD,
+    APP_NAME,
+    APP_VERSION,
+    get_icon_path,
+    log_buffer,
+    run_in_thread,
+)
+
+APP_KOFI = 'ko-fi.com/wezzystrap'
+_NOTIFICATION_APP_ID = f'{APP_NAME}.Notifications'
+_TOAST_TEMPLATE = '<toast><visual><binding template="ToastGeneric"></binding></visual></toast>'
+
+
+def _is_admin() -> bool:
+    if sys.platform == 'darwin' or sys.platform.startswith('linux'):
+        return hasattr(os, 'geteuid') and os.geteuid() == 0
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin()) if hasattr(ctypes, 'windll') else False
+    except Exception:
+        return False
+
+
+class SystemTray:
+    """System tray icon with menu."""
+
+    def __init__(
+        self,
+        app: QApplication,
+        config_manager,
+        proxy_master,
+        roblox_monitor=None,
+    ):
+        self.app = app
+        self.config_manager = config_manager
+        self.proxy_master = proxy_master
+        self.roblox_monitor = roblox_monitor
+
+        # Keep references to open windows to prevent garbage collection
+        self.open_windows = []
+        self.dashboard_window = None
+        self._exiting = False
+        self._dashboard_close_notice_shown = False
+        self._mac_beta_warning_shown = False
+        self._notification_app_id = None
+        self._tray_cleaned_up = False
+
+        # Create tray icon
+        self.tray = QSystemTrayIcon()
+        self._set_icon()
+        self._update_tooltip()
+
+        # Create menu
+        self.menu = QMenu()
+        self._create_menu()
+        # Builds the Settings-tab-backing QAction objects. Not added to the
+        # visible tray menu, which is kept minimal (Proxy Settings + Exit).
+        self._create_settings_menu()
+        self.menu.aboutToShow.connect(self._ensure_exit_action_enabled)
+        self.tray.setContextMenu(self.menu)
+
+        # Apply initial theme
+        ThemeManager.apply_theme(self.config_manager.theme)
+
+        # Connect tray activation signal
+        self.tray.activated.connect(self._on_tray_activated)
+
+        # Show tray icon
+        self.tray.show()
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            log_buffer.log('Tray', 'No system tray/menu-bar host is available')
+        elif not self.tray.isVisible():
+            log_buffer.log('Tray', 'System tray/menu-bar icon did not become visible')
+        else:
+            log_buffer.log('Tray', 'System tray/menu-bar icon is visible')
+
+    def _set_icon(self):
+        """Set the tray icon."""
+        if icon_path := get_icon_path():
+            self.tray.setIcon(QIcon(str(icon_path)))
+        else:
+            # Use a default icon if none is available
+            self.tray.setIcon(
+                self.app.style().standardIcon(self.app.style().StandardPixmap.SP_ComputerIcon)
+            )
+
+    def _update_tooltip(self):
+        """Update the tooltip text based on proxy status."""
+        status = 'Running' if self.proxy_master.is_running else 'Stopped'
+        self.tray.setToolTip(f'{APP_NAME} - {status}')
+
+    def _create_menu(self):
+        """Create the minimal tray menu needed for proxy injection and exit."""
+        title_action = QAction(f'{APP_NAME} v{APP_VERSION}', self.menu)
+        title_action.setEnabled(False)
+        self.menu.addAction(title_action)
+
+        self.menu.addSeparator()
+
+        self.dashboard_action = QAction('Proxy Settings', self.menu)
+        self.dashboard_action.triggered.connect(self._toggle_dashboard)
+        self.menu.addAction(self.dashboard_action)
+
+        self.menu.addSeparator()
+
+        self.exit_action = QAction('Exit', self.menu)
+        self.exit_action.setEnabled(True)
+        self.exit_action.triggered.connect(self._exit_app)
+        self.menu.addAction(self.exit_action)
+
+    def _ensure_exit_action_enabled(self):
+        """Keep quit available even when other tray actions are temporarily disabled."""
+        exit_action = getattr(self, 'exit_action', None)
+        if exit_action is not None:
+            exit_action.setEnabled(True)
+
+    def _create_settings_menu(self):
+        """Build the settings action objects backing the dashboard Settings tab.
+
+        These QActions are not shown in the tray's right-click menu (kept
+        minimal), but the Settings tab reads/writes them directly.
+        """
+        settings_menu = QMenu('Settings', self.menu)
+
+        # Theme submenu
+        theme_menu = QMenu('Theme', settings_menu)
+
+        # Theme actions (radio buttons)
+        self.theme_actions = {}
+        for theme_name in ['System', 'Light', 'Dark', 'Wezzystrap']:
+            action = QAction(theme_name, theme_menu)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked, t=theme_name: self._set_theme(t))
+            theme_menu.addAction(action)
+            self.theme_actions[theme_name] = action
+
+        # Set current theme as checked
+        current_theme = self.config_manager.theme
+        if current_theme in self.theme_actions:
+            self.theme_actions[current_theme].setChecked(True)
+
+        settings_menu.addMenu(theme_menu)
+
+        # Convenience submenu
+        convenience_menu = QMenu('Convenience', settings_menu)
+
+        # Always on Top toggle
+        self.always_on_top_action = QAction('Always on Top', convenience_menu)
+        self.always_on_top_action.setCheckable(True)
+        self.always_on_top_action.setChecked(self.config_manager.always_on_top)
+        self.always_on_top_action.triggered.connect(self._toggle_always_on_top)
+        convenience_menu.addAction(self.always_on_top_action)
+
+        # Auto delete cache on Roblox exit
+        self.auto_delete_cache_action = QAction('Auto-Clear Cache on Exit', convenience_menu)
+        self.auto_delete_cache_action.setCheckable(True)
+        self.auto_delete_cache_action.setChecked(self.config_manager.auto_delete_cache_on_exit)
+        self.auto_delete_cache_action.triggered.connect(self._toggle_auto_delete_cache)
+        convenience_menu.addAction(self.auto_delete_cache_action)
+
+        # Clear cache on launch
+        self.clear_cache_action = QAction('Clear Cache on Launch', convenience_menu)
+        self.clear_cache_action.setCheckable(True)
+        self.clear_cache_action.setChecked(self.config_manager.clear_cache_on_launch)
+        self.clear_cache_action.triggered.connect(self._toggle_clear_cache_on_launch)
+        convenience_menu.addAction(self.clear_cache_action)
+
+        # Close to Tray
+        self.close_to_tray_action = QAction('Close to Tray', convenience_menu)
+        self.close_to_tray_action.setCheckable(True)
+        self.close_to_tray_action.setChecked(self.config_manager.close_to_tray)
+        self.close_to_tray_action.triggered.connect(self._toggle_close_to_tray)
+        convenience_menu.addAction(self.close_to_tray_action)
+
+        settings_menu.addMenu(convenience_menu)
+
+    def _refresh_settings_tab(self):
+        """Push current config state to the Settings tab if the dashboard is open."""
+        if self.dashboard_window and hasattr(self.dashboard_window, '_settings_tab'):
+            self.dashboard_window._settings_tab.refresh_from_config()
+
+    def set_proxy_features_enabled(self, enabled: bool):
+        """Persist and apply the top-level proxy feature toggle."""
+        self.config_manager.proxy_features_enabled = enabled
+
+        if enabled:
+            if sys.platform == 'darwin':
+                # The macOS privileged proxy helper was removed in this build.
+                self.config_manager.proxy_features_enabled = False
+                log_buffer.log(
+                    'ProxyHelper',
+                    'macOS proxy helper is not available in this build',
+                )
+                enabled = False
+            elif sys.platform.startswith('linux'):
+                self.proxy_master.start()
+            elif _is_admin():
+                self.proxy_master.start()
+            else:
+                from .app import _relaunch_as_admin
+
+                log_buffer.log('Proxy', 'Proxy features enabled: requesting administrator relaunch')
+                if _relaunch_as_admin():
+                    self._exiting = True
+                    self.app.quit()
+                    return
+
+                self.config_manager.proxy_features_enabled = False
+                log_buffer.log(
+                    'Proxy',
+                    'Administrator relaunch was cancelled; proxy features remain disabled',
+                )
+                enabled = False
+        else:
+            try:
+                run_in_thread(self.proxy_master.stop)()
+            except Exception:
+                self.proxy_master.stop()
+
+        self.update_status()
+        if self.dashboard_window and hasattr(self.dashboard_window, 'set_proxy_features_enabled'):
+            self.dashboard_window.set_proxy_features_enabled(enabled)
+        self._refresh_settings_tab()
+
+    def _set_theme(self, theme: str):
+        """Set the application theme."""
+        # Update checkmarks
+        for name, action in self.theme_actions.items():
+            action.setChecked(name == theme)
+
+        # Apply theme
+        ThemeManager.apply_theme(theme)
+
+        # Save to config
+        self.config_manager.theme = theme
+        self._refresh_settings_tab()
+
+    def _toggle_always_on_top(self):
+        """Toggle always on top setting."""
+        new_state = not self.config_manager.always_on_top
+        self.config_manager.always_on_top = new_state
+        self.always_on_top_action.setChecked(new_state)
+
+        # Apply to all open windows (only if they're visible)
+        from PyQt6.QtCore import Qt
+
+        for window in self.open_windows:
+            if window.isVisible():
+                flags = window.windowFlags()
+                if new_state:
+                    flags |= Qt.WindowType.WindowStaysOnTopHint
+                else:
+                    flags &= ~Qt.WindowType.WindowStaysOnTopHint
+                window.setWindowFlags(flags)
+                window.show()
+        self._refresh_settings_tab()
+
+    def _toggle_auto_delete_cache(self):
+        """Toggle auto delete cache on Roblox exit setting."""
+        new_state = not self.config_manager.auto_delete_cache_on_exit
+        self.config_manager.auto_delete_cache_on_exit = new_state
+        self.auto_delete_cache_action.setChecked(new_state)
+        self._refresh_settings_tab()
+
+    def _toggle_clear_cache_on_launch(self):
+        """Toggle clear cache on launch setting."""
+        new_state = not self.config_manager.clear_cache_on_launch
+        self.config_manager.clear_cache_on_launch = new_state
+        self.clear_cache_action.setChecked(new_state)
+        self._refresh_settings_tab()
+
+    def _toggle_close_to_tray(self):
+        """Toggle close to tray setting."""
+        new_state = not self.config_manager.close_to_tray
+        self.config_manager.close_to_tray = new_state
+        self.close_to_tray_action.setChecked(new_state)
+        self._refresh_settings_tab()
+
+    def _apply_always_on_top_to_window(self, window):
+        """Apply always on top setting to a window."""
+        if self.config_manager.always_on_top:
+            from PyQt6.QtCore import Qt
+
+            flags = window.windowFlags()
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+            window.setWindowFlags(flags)
+
+    def _show_logs(self):
+        """Show Logs window — only one instance allowed."""
+        for w in self.open_windows:
+            if isinstance(w, LogsWindow):
+                w.show()
+                w.raise_()
+                w.activateWindow()
+                return
+        window = LogsWindow()
+        window.destroyed.connect(lambda: self._remove_window(window))
+        self.open_windows.append(window)
+        self._apply_always_on_top_to_window(window)
+        window.show()
+
+    def _show_replacer_config(self):
+        """Show Replacer Config window (Dashboard)."""
+        self._set_dashboard_foreground_mode(True)
+        if self.dashboard_window:
+            self.dashboard_window.show()
+            self.dashboard_window.raise_()
+            self.dashboard_window.activateWindow()
+            QTimer.singleShot(0, self._show_macos_beta_warning)
+            return
+
+        from PyQt6.QtCore import Qt
+
+        window = ReplacerConfigWindow(
+            self.config_manager,
+            self.proxy_master,
+            self.roblox_monitor,
+            system_tray=self,
+        )
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        window.destroyed.connect(self._on_dashboard_destroyed)
+        self.dashboard_window = window
+        self.open_windows.append(window)
+        # Note: ReplacerConfigWindow applies always_on_top in its __init__
+        window.show()
+        QTimer.singleShot(0, self._show_macos_beta_warning)
+
+    def _on_dashboard_destroyed(self):
+        """Handle dashboard destruction."""
+        self._set_dashboard_foreground_mode(False)
+        if self.dashboard_window in self.open_windows:
+            self.open_windows.remove(self.dashboard_window)
+        self.dashboard_window = None
+        if not self._exiting and not self.config_manager.close_to_tray:
+            self._exit_app()
+
+    def _toggle_dashboard(self):
+        """Toggle dashboard visibility."""
+        if self.dashboard_window and self.dashboard_window.isVisible():
+            self.dashboard_window.hide()
+            self._set_dashboard_foreground_mode(False)
+        else:
+            self._show_replacer_config()
+
+    def _set_dashboard_foreground_mode(self, enabled: bool):
+        """No-op: the macOS activation-policy helper was removed in this build."""
+        return
+
+    def notify_dashboard_closed(self):
+        """Show the tray notice that the app is still running."""
+        if self._dashboard_close_notice_shown:
+            return
+
+        self._dashboard_close_notice_shown = True
+        title = APP_NAME
+        message = 'Wezzystrap is still running in the system tray. Right click and select the exit option to quit.'
+        icon_path = get_icon_path()
+
+        if os.name != 'nt':
+            if icon_path is not None:
+                self.tray.showMessage(title, message, QIcon(str(icon_path)), 10000)
+            else:
+                self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.NoIcon, 10000)
+            return
+
+        if self._show_windows_notification(title, message, icon_path):
+            return
+
+        if icon_path is not None:
+            self.tray.showMessage(title, message, QIcon(str(icon_path)), 10000)
+        else:
+            self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.NoIcon, 10000)
+
+    def _show_windows_notification(self, title: str, message: str, icon_path) -> bool:
+        """Show a silent Windows toast with the app icon and app identity."""
+        try:
+            app_id = self._ensure_notification_app_id()
+            if not app_id:
+                return False
+
+            from win11toast import notify
+
+            notify(
+                title=title,
+                body=message,
+                icon=str(icon_path) if icon_path is not None else None,
+                audio={'silent': 'true'},
+                duration='short',
+                app_id=app_id,
+                xml=_TOAST_TEMPLATE,
+            )
+            return True
+        except Exception:
+            return False
+
+    def _ensure_notification_app_id(self) -> str | None:
+        """Register and cache the AUMID used for Wezzystrap notifications."""
+        if self._notification_app_id:
+            return self._notification_app_id
+
+        if os.name != 'nt':
+            return None
+        if winreg is None:
+            return None
+
+        app_id = _NOTIFICATION_APP_ID
+        icon_path = get_icon_path()
+
+        try:
+            key = winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER, rf'SOFTWARE\Classes\AppUserModelId\{app_id}'
+            )
+            winreg.SetValueEx(key, 'DisplayName', 0, winreg.REG_EXPAND_SZ, APP_NAME)
+            winreg.SetValueEx(key, 'IconBackgroundColor', 0, winreg.REG_SZ, '00000000')
+            if icon_path is not None:
+                winreg.SetValueEx(key, 'IconUri', 0, winreg.REG_SZ, str(icon_path))
+            winreg.SetValueEx(key, 'ShowInSettings', 0, winreg.REG_DWORD, 1)
+            try:
+                key.Close()
+            except Exception:
+                pass
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        except Exception:
+            return None
+
+        self._notification_app_id = app_id
+        return app_id
+
+    def _on_tray_activated(self, reason):
+        """Handle tray icon activation (e.g., click)."""
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:  # Trigger is usually left-click
+            # On macOS, clicking the menu-bar icon is how the user opens its
+            # menu. Treating that click as a dashboard toggle makes a visible
+            # dashboard disappear before the user can select a menu command.
+            if sys.platform == 'darwin':
+                return
+            self._toggle_dashboard()
+
+    def _remove_window(self, window):
+        """Remove window from tracking list."""
+        if window in self.open_windows:
+            self.open_windows.remove(window)
+
+    def _open_discord_server(self):
+        """Open the Discord server invite in the default browser."""
+        discord_url = (
+            APP_DISCORD
+            if APP_DISCORD.startswith(('http://', 'https://'))
+            else f'https://{APP_DISCORD}'
+        )
+        QDesktopServices.openUrl(QUrl(discord_url))
+
+    def _show_macos_beta_warning(self):
+        """Show the macOS early-beta warning once per app session."""
+        if self._mac_beta_warning_shown or sys.platform != 'darwin':
+            return
+        if self.dashboard_window is None or not self.dashboard_window.isVisible():
+            return
+
+        self._mac_beta_warning_shown = True
+
+        _top = QApplication.topLevelWidgets()
+        _parent = next((w for w in _top if w.isVisible()), self.dashboard_window)
+        _on_top = any(
+            w.isVisible() and bool(w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+            for w in _top
+        )
+
+        dialog = QDialog(_parent)
+        if _on_top:
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        dialog.setWindowTitle('macOS Beta Warning')
+
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(12)
+
+        label = QLabel(
+            'macOS is in extremely early beta and does not support the AppleBlox bootstrapper yet.\n\n'
+            'Please report bugs in the Discord server.'
+        )
+        label.setWordWrap(True)
+        layout.addWidget(label)
+
+        button_row = QHBoxLayout()
+        discord_btn = QPushButton('Discord Server')
+        discord_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        discord_btn.setFlat(True)
+        discord_btn.setStyleSheet(
+            'QPushButton { border: none; padding: 0; background: transparent; color: #2f6feb; text-decoration: underline; }'
+            'QPushButton:hover { text-decoration: none; }'
+        )
+        ok_btn = QPushButton('OK')
+        ok_btn.setDefault(True)
+        ok_btn.setAutoDefault(True)
+        ok_btn.setFixedWidth(80)
+
+        button_row.addWidget(discord_btn)
+        button_row.addStretch()
+        button_row.addWidget(ok_btn)
+        layout.addLayout(button_row)
+
+        if icon_path := get_icon_path():
+            dialog.setWindowIcon(QIcon(str(icon_path)))
+
+        discord_btn.clicked.connect(self._open_discord_server)
+        ok_btn.clicked.connect(dialog.accept)
+
+        dialog.exec()
+
+    def _copy_discord(self):
+        """Copy Discord invite to clipboard."""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+
+        QApplication.clipboard().setText(f'https://{APP_DISCORD}')
+
+        _top = QApplication.topLevelWidgets()
+        _parent = next((w for w in _top if w.isVisible()), None)
+        _on_top = any(
+            w.isVisible() and bool(w.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+            for w in _top
+        )
+        msg_box = QMessageBox(_parent)
+        if _on_top:
+            msg_box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        msg_box.setWindowTitle('Discord Invite Copied')
+        msg_box.setText('Discord invite copied!')
+        msg_box.setInformativeText(f'https://{APP_DISCORD}')
+        msg_box.setIcon(QMessageBox.Icon.Information)
+        if icon_path := get_icon_path():
+            from PyQt6.QtGui import QIcon
+
+            msg_box.setWindowIcon(QIcon(str(icon_path)))
+        msg_box.exec()
+
+    def _open_kofi(self):
+        """Open Ko-fi page in browser."""
+        import webbrowser
+
+        webbrowser.open(f'https://{APP_KOFI}')
+
+    def _exit_app(self):
+        """Exit the application."""
+        self._exiting = True
+        self.cleanup_tray_icon()
+        # Stop proxy: always attempt to stop so startup failures (e.g., UAC rejected)
+        # that leave background threads or waiters won't be skipped.
+        try:
+            # Stop proxy asynchronously to avoid blocking the UI/tray menu
+            run_in_thread(self.proxy_master.stop)()
+        except Exception:
+            # Fall back to synchronous stop if async invocation fails
+            try:
+                self.proxy_master.stop()
+            except Exception:
+                pass
+
+        # Quit Qt app
+        self.app.quit()
+
+    def cleanup_tray_icon(self):
+        """Remove the tray icon before the Qt event loop exits."""
+        if self._tray_cleaned_up:
+            return
+
+        self._tray_cleaned_up = True
+        try:
+            self.tray.hide()
+            self.tray.setContextMenu(None)
+            self.tray.deleteLater()
+            QApplication.processEvents()
+        except Exception:
+            pass
+
+    def update_status(self):
+        """Update the status (called periodically or on proxy state change)."""
+        self._update_tooltip()
